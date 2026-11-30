@@ -3,10 +3,24 @@ import os
 import sys
 
 from . import usage
-from .llm_http import post_json
+from .llm_http import post_json, check_server as _check_server, check_model_listed
 
 ollama_url = "http://localhost:11434/api/generate"
 default_model = os.environ.get("VLLM_MODEL", "qwen3.5:latest")
+
+
+def check_server(model: str, host: str = ollama_url) -> None:
+    """Before a run: make sure Ollama is reachable and has `model` pulled. Raises FatalLLMError otherwise."""
+    base = host.rsplit("/api/", 1)[0]
+    server = f"Ollama at {base}"
+    data = _check_server(f"{base}/api/tags", None, server)
+    if data is None:
+        return
+    names = [m.get("name") for m in (data.get("models") or []) if isinstance(m, dict)]
+    # "qwen3.5" and "qwen3.5:latest" are the same model in Ollama
+    if ":" not in model and f"{model}:latest" in names:
+        return
+    check_model_listed(model, names, server)
 
 
 def _generate(host: str, payload: dict, timeout: int) -> str:

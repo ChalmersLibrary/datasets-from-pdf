@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from . import usage
-from .llm_http import post_json, env_int
+from .llm_http import post_json, env_int, check_server as _check_server, check_model_listed
 
 
 def _load_env_file(path: Path) -> None:
@@ -33,6 +33,27 @@ vllm_enable_thinking = os.environ.get("VLLM_ENABLE_THINKING", "0").lower() in ("
 default_model = os.environ.get("VLLM_MODEL", "qwen3.5")
 
 
+def _headers() -> dict:
+    headers = {"Content-Type": "application/json"}
+    if vllm_api_key:
+        headers["Authorization"] = f"Bearer {vllm_api_key}"
+    return headers
+
+
+def check_server(model: str) -> None:
+    """Before a run: make sure the server is reachable, accepts the API key and serves `model`.
+
+    Raises FatalLLMError otherwise.
+    """
+    server = f"vLLM server {vllm_base_url}"
+    data = _check_server(f"{vllm_base_url}/v1/models", _headers(), server)
+    if data is None:
+        return
+    models = data.get("data") if isinstance(data, dict) else None
+    ids = [m.get("id") for m in models or [] if isinstance(m, dict)]
+    check_model_listed(model, ids, server)
+
+
 def chat_completion(model: str, prompt: str, image_url: str | None = None,
                     response_format: dict | None = None, system: str | None = None,
                     temperature: float = 0.1) -> str:
@@ -55,12 +76,8 @@ def chat_completion(model: str, prompt: str, image_url: str | None = None,
     if response_format:
         payload["response_format"] = response_format
 
-    headers = {"Content-Type": "application/json"}
-    if vllm_api_key:
-        headers["Authorization"] = f"Bearer {vllm_api_key}"
-
     url = f"{vllm_base_url}/v1/chat/completions"
-    data, elapsed = post_json(url, payload=payload, headers=headers, timeout=vllm_timeout)
+    data, elapsed = post_json(url, payload=payload, headers=_headers(), timeout=vllm_timeout)
     tokens = data.get("usage") or {}
     usage.record(elapsed, tokens.get("prompt_tokens"), tokens.get("completion_tokens"))
     try:

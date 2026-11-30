@@ -258,7 +258,16 @@ def extract_datasets_from_pdf(pdf_path: Path, model: str = DEFAULT_MODEL,
                                ref_char_limit: int = 30000,
                                ocr_fallback: bool = True,
                                enrich_urls: bool = False,
-                               backend: str = "ollama") -> tuple[list[Dataset], list[int], bool, str | None, LLMUsage]:
+                               backend: str = "ollama",
+                               ) -> tuple[list[Dataset], list[int], bool, str | None, LLMUsage, list[str]]:
+    """Extract dataset records from one PDF.
+
+    Returns (datasets, ocr_pages, das_found, paper_doi, llm_usage, failed_sections).
+    A section whose LLM call fails (e.g. prompt longer than the model's context, or no valid
+    JSON in the answer) is listed in failed_sections and the other section's datasets are kept.
+    If every section that was sent to the LLM failed, the last error is raised instead.
+    FatalLLMError (bad API key, unknown model …) is always raised at once.
+    """
     if backend not in _BACKENDS:
         raise ValueError(f"unknown backend {backend!r} (choose from {', '.join(_BACKENDS)})")
     complete = _BACKENDS[backend]
@@ -269,15 +278,33 @@ def extract_datasets_from_pdf(pdf_path: Path, model: str = DEFAULT_MODEL,
     header = article_header(text)
 
     all_records: list[dict] = []
+    failed_sections: list[str] = []
+    attempted = 0
+    last_error: Exception | None = None
+
+    def run_section(section_name: str, section_text: str) -> None:
+        nonlocal attempted, last_error
+        attempted += 1
+        try:
+            records = query_section(complete, model, section_name, section_text, header)
+        except FatalLLMError:
+            raise
+        except Exception as exc:
+            print(f"[warn] {section_name}: LLM extraction failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            failed_sections.append(section_name)
+            last_error = exc
+            return
+        for d in records:
+            d["source_section"] = section_name
+            all_records.append(d)
 
     das = find_data_availability(text)
     das_found = bool(das)
     if das:
         print(f"[info] Found Data Availability section ({len(das)} chars)",
               file=sys.stderr)
-        for d in query_section(complete, model, "data_availability_statement", das, header):
-            d["source_section"] = "data_availability_statement"
-            all_records.append(d)
+        run_section("data_availability_statement", das)
     else:
         print("[info] No Data Availability Statement found.", file=sys.stderr)
 
@@ -290,11 +317,12 @@ def extract_datasets_from_pdf(pdf_path: Path, model: str = DEFAULT_MODEL,
                 refs = refs[:ref_char_limit]
             print(f"[info] Scanning References section ({len(refs)} chars)",
                   file=sys.stderr)
-            for d in query_section(complete, model, "references", refs, header):
-                d["source_section"] = "references"
-                all_records.append(d)
+            run_section("references", refs)
         else:
             print("[info] No References section found.", file=sys.stderr)
+
+    if attempted and len(failed_sections) == attempted:
+        raise last_error
 
     if enrich_urls:
         for i, record in enumerate(all_records):
@@ -322,4 +350,4 @@ def extract_datasets_from_pdf(pdf_path: Path, model: str = DEFAULT_MODEL,
         )
         for d in all_records
     ]
-    return datasets, ocr_pages, das_found, paper_doi, usage.current()
+    return datasets, ocr_pages, das_found, paper_doi, usage.current(), failed_sections

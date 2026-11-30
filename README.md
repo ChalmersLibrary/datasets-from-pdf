@@ -88,7 +88,7 @@ python -m main --batch-dir ./pdf_files --csv-output ./results/output.csv --backe
 
 - batch vLLM, files read from ZIP and output written to a MS Excel file (without printing JSON to screen)       
 ```
-python -m main --input-zip ./pdf_files/files.zip --xlsx-output ./results/output.xlsx --backend vllm --quite       
+python -m main --input-zip ./pdf_files/files.zip --xlsx-output ./results/output.xlsx --backend vllm --quiet       
 ``` 
     
 **Arguments**
@@ -103,12 +103,21 @@ python -m main --input-zip ./pdf_files/files.zip --xlsx-output ./results/output.
 | `--csv-output` | Path to output CSV file (incl. directory + file name); appended to if it exists |
 | `--xlsx-output` | Path to output Excel file (incl. directory + file name, `.xlsx`); appended to if it exists |
 | `-q`, `--quiet` | Do not print JSON output to the screen |
-| `--max-consecutive-errors N` | Stop a batch after N PDFs in a row have failed (default: 5, 0 = never). A batch also stops at once if the LLM server rejects the API key or model (401/403/404). Temporary errors (timeouts, 429, 5xx) are first retried `VLLM_RETRIES` times (default 4, set in `.env`) |
+| `--max-consecutive-errors N` | Stop a batch after N PDFs in a row have failed (default: 5, 0 = never). A batch also stops at once if the LLM server rejects the API key or model (401/403/404). Temporary errors (timeouts, dropped connections, 429, 5xx) are first retried `VLLM_RETRIES` times (default 4, set in `.env`) |
+| `--resume` | Batch: skip PDFs that are already in the output (`--csv-output`, `--xlsx-output` and/or `--out`; with several, a PDF must be in all of them). Use it to continue a run that was stopped, e.g. by the SLURM time limit. PDFs are matched by file name and keep the same `id` as in the first run |
+| `--no-server-check` | Skip the start-up check (see below) |
 | `--model MODEL` | Ollama model name (default: `qwen3.5`) |
 | `--enrich-urls` | Try and also extract metadata from found data publications for more correct output (slower) |
 | `--no-ocr` | Disable OCR fallback for image-based pages |
 | `--no-references` | Skip scanning the references section |
      
+**Errors and interrupted runs**
+
+- Before the first PDF, the tool checks that the LLM server is reachable, accepts the API key and serves `--model` (`/v1/models` for vLLM/LiteLLM, `/api/tags` for Ollama). If not, it stops with exit code 2.
+- If the LLM call fails for one section (e.g. the reference list is longer than the model's context), the datasets from the other section are still written. The PDF is reported as *incomplete* and the section is listed in `failed_sections` in the JSON output. If every section fails, the PDF counts as failed.
+- Ctrl-C or SIGTERM (which SLURM sends at the time limit) stops the run after the current results have been written, so a PDF never ends up in the CSV but not in the Excel file. The summary is printed, and the exit code is 130 (Ctrl-C) or 143 (SIGTERM). Run the same command with `--resume` to continue.
+- Exit codes: 0 = all OK, 1 = some PDFs failed or are incomplete, 2 = batch stopped (LLM server problem or too many failures in a row).
+
 **Response (dataset, JSON)**
 
 | Field | Description |
