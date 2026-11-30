@@ -77,12 +77,14 @@ _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]
 
 
 def _clean_values(obj):
-    """Recursively make values safe to write: True/False -> 1/0, and characters that are invalid
-    in XML removed from strings (None and other values are left unchanged)."""
+    """Recursively make values safe to write: True/False -> 1/0, and in strings characters that
+    are invalid in XML removed and line breaks/runs of whitespace (PDF layout, not content)
+    collapsed to single spaces, so each dataset is one line in the CSV.
+    None and other values are left unchanged."""
     if isinstance(obj, bool):
         return int(obj)
     if isinstance(obj, str):
-        return _XML_INVALID.sub("", obj)
+        return " ".join(_XML_INVALID.sub("", obj).split())
     if isinstance(obj, dict):
         return {k: _clean_values(v) for k, v in obj.items()}
     if isinstance(obj, list):
