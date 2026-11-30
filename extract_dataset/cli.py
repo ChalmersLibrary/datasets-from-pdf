@@ -22,6 +22,23 @@ from .vllm_api import default_model as vllm_default_model
 _DATASET_FIELDS = [f.name for f in fields(Dataset)]
 _USAGE_FIELDS = ["response_time", "prompt_tokens", "completion_tokens"]
 _CSV_COLUMNS = ["id", "file", "paper_doi", "das_found", "ocr_page_count"] + _DATASET_FIELDS + ["vlm"] + _USAGE_FIELDS
+# With --openalex-export an "openalex_id" column follows "file".
+_OPENALEX_COLUMNS = _CSV_COLUMNS[:2] + ["openalex_id"] + _CSV_COLUMNS[2:]
+_OPENALEX_FILE_RE = re.compile(r"(W\d+)", re.IGNORECASE)
+
+
+def _columns(openalex: bool) -> list[str]:
+    return _OPENALEX_COLUMNS if openalex else _CSV_COLUMNS
+
+
+def _openalex_id(pdf: Path) -> str | None:
+    """"W3210272413.pdf" -> "https://openalex.org/W3210272413" (None if the name is not an OpenAlex work id)."""
+    m = _OPENALEX_FILE_RE.match(pdf.stem)
+    if not m:
+        print(f"[warn] {pdf.name}: file name does not start with an OpenAlex work id (W…); "
+              f"openalex_id left empty", file=sys.stderr)
+        return None
+    return f"https://openalex.org/{m.group(1).upper()}"
 
 
 # ---------------------------------------------------------------------------
@@ -94,12 +111,14 @@ def _clean_values(obj):
 
 def _result_rows(file_id: int, pdf: Path, paper_doi: str | None, das_found: bool,
                  ocr_pages: list[int], datasets: list[Dataset], vlm: str,
-                 llm_usage: LLMUsage) -> list[dict]:
+                 llm_usage: LLMUsage, openalex_id: str | None = None) -> list[dict]:
     """One row per dataset (or a single empty row if none were found).
 
     Usage columns are per-paper totals over all LLM calls, repeated on each row.
+    The writers pick the columns they need, so openalex_id is ignored without --openalex-export.
     """
-    base = {"id": file_id, "file": pdf.name, "paper_doi": paper_doi, "das_found": das_found, "ocr_page_count": len(ocr_pages)}
+    base = {"id": file_id, "file": pdf.name, "openalex_id": openalex_id, "paper_doi": paper_doi,
+            "das_found": das_found, "ocr_page_count": len(ocr_pages)}
     tail = {"vlm": vlm, **llm_usage.as_dict()}
     if datasets:
         rows = [{**base, **asdict(d), **tail} for d in datasets]
@@ -108,27 +127,33 @@ def _result_rows(file_id: int, pdf: Path, paper_doi: str | None, das_found: bool
     return _clean_values(rows)
 
 
-def _check_header(path: Path, header: list) -> None:
-    if list(header) != _CSV_COLUMNS:
-        raise RuntimeError(
+def _check_header(path: Path, header, columns: list[str] = _CSV_COLUMNS) -> None:
+    header = list(header)
+    if header == columns:
+        return
+    if header == _OPENALEX_COLUMNS:
+        raise RuntimeError(f"{path} has an openalex_id column; add --openalex-export or use a new output file")
+    if header == _CSV_COLUMNS:
+        raise RuntimeError(f"{path} has no openalex_id column; drop --openalex-export or use a new output file")
+    raise RuntimeError(
             f"{path} has different columns than this version writes "
             f"(it was created by an older version of this tool); "
             f"use a new output file")
 
 
-def _append_csv_rows(csv_path: Path, rows: list[dict]) -> None:
+def _append_csv_rows(csv_path: Path, rows: list[dict], columns: list[str] = _CSV_COLUMNS) -> None:
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
     if not write_header:
         with csv_path.open(newline="", encoding="utf-8") as f:
-            _check_header(csv_path, next(csv.reader(f), []))
+            _check_header(csv_path, next(csv.reader(f), []), columns)
     with csv_path.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=_CSV_COLUMNS)
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         if write_header:
             writer.writeheader()
         writer.writerows(rows)
 
 
-def _append_xlsx_rows(xlsx_path: Path, rows: list[dict]) -> None:
+def _append_xlsx_rows(xlsx_path: Path, rows: list[dict], columns: list[str] = _CSV_COLUMNS) -> None:
     try:
         from openpyxl import Workbook, load_workbook
     except ImportError:
@@ -136,15 +161,15 @@ def _append_xlsx_rows(xlsx_path: Path, rows: list[dict]) -> None:
     if xlsx_path.exists() and xlsx_path.stat().st_size > 0:
         wb = load_workbook(xlsx_path)
         ws = wb.active
-        _check_header(xlsx_path, next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+        _check_header(xlsx_path, next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()), columns)
     else:
         wb = Workbook()
         ws = wb.active
         ws.title = "datasets"
-        ws.append(_CSV_COLUMNS)
+        ws.append(columns)
         ws.freeze_panes = "A2"
     for row in rows:
-        ws.append([row.get(c) for c in _CSV_COLUMNS])
+        ws.append([row.get(c) for c in columns])
     # Save to a temp file and rename it over the original, so a job killed mid-save
     # (e.g. at the SLURM time limit) never leaves a corrupted workbook behind.
     tmp = xlsx_path.with_name(f".{xlsx_path.name}.tmp")
@@ -173,7 +198,7 @@ def _already_processed(pdfs: list[Path], args) -> set[str]:
         if args.xlsx_output.exists() and args.xlsx_output.stat().st_size > 0:
             from openpyxl import load_workbook
             wb = load_workbook(args.xlsx_output, read_only=True)
-            col = _CSV_COLUMNS.index("file")
+            col = _columns(args.openalex_export).index("file")
             for row in wb.active.iter_rows(min_row=2, values_only=True):
                 if row and len(row) > col and row[col]:
                     names.add(str(row[col]))
@@ -216,9 +241,11 @@ def _process_one(pdf: Path, args, file_id: int = 1) -> list[str]:
         backend=args.backend,
     )
 
+    openalex_id = _openalex_id(pdf) if args.openalex_export else None
     output = {
         "id": file_id,
         "file": pdf.name,
+        **({"openalex_id": openalex_id} if args.openalex_export else {}),
         "paper_doi": paper_doi,
         "das_found": das_found,
         "ocr_pages": ocr_pages,
@@ -231,7 +258,9 @@ def _process_one(pdf: Path, args, file_id: int = 1) -> list[str]:
     if not args.out and not args.quiet:
         print(text)
 
-    rows = _result_rows(file_id, pdf, paper_doi, das_found, ocr_pages, datasets, args.model, llm_usage)
+    rows = _result_rows(file_id, pdf, paper_doi, das_found, ocr_pages, datasets, args.model, llm_usage,
+                        openalex_id)
+    columns = _columns(args.openalex_export)
     with _defer_stop():
         target = None
         try:
@@ -243,11 +272,11 @@ def _process_one(pdf: Path, args, file_id: int = 1) -> list[str]:
                 print(f"[info] wrote {out_path}", file=sys.stderr)
             if args.csv_output:
                 target = args.csv_output
-                _append_csv_rows(args.csv_output, rows)
+                _append_csv_rows(args.csv_output, rows, columns)
                 print(f"[info] appended to {args.csv_output}", file=sys.stderr)
             if args.xlsx_output:
                 target = args.xlsx_output
-                _append_xlsx_rows(args.xlsx_output, rows)
+                _append_xlsx_rows(args.xlsx_output, rows, columns)
                 print(f"[info] appended to {args.xlsx_output}", file=sys.stderr)
         except Exception as exc:
             # The same problem would hit every following PDF, so this is not a per-PDF error.
@@ -288,6 +317,9 @@ def main() -> int:
                     help="Do not print the JSON output to the screen")
     ap.add_argument("--max-consecutive-errors", type=int, default=5, metavar="N",
                     help="Stop a batch after N PDFs in a row have failed (default: 5, 0 = never stop)")
+    ap.add_argument("--openalex-export", action="store_true",
+                    help='Input PDFs are named by OpenAlex work id ("W123456.pdf"): add an '
+                         'openalex_id column ("https://openalex.org/W123456") after "file"')
     ap.add_argument("--resume", action="store_true",
                     help="Batch: skip PDFs whose results are already in the output files "
                          "(--csv-output, --xlsx-output and/or --out), e.g. after an interrupted run")
@@ -317,11 +349,12 @@ def main() -> int:
             (args.out if args.out.suffix == "" else args.out.parent).mkdir(parents=True, exist_ok=True)
         if args.csv_output and args.csv_output.exists() and args.csv_output.stat().st_size > 0:
             with args.csv_output.open(newline="", encoding="utf-8") as f:
-                _check_header(args.csv_output, next(csv.reader(f), []))
+                _check_header(args.csv_output, next(csv.reader(f), []), _columns(args.openalex_export))
         if args.xlsx_output and args.xlsx_output.exists() and args.xlsx_output.stat().st_size > 0:
             from openpyxl import load_workbook
             wb = load_workbook(args.xlsx_output, read_only=True)
-            _check_header(args.xlsx_output, next(wb.active.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+            _check_header(args.xlsx_output, next(wb.active.iter_rows(min_row=1, max_row=1, values_only=True), ()),
+                          _columns(args.openalex_export))
             wb.close()
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
