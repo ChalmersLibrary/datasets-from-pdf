@@ -16,10 +16,13 @@ _LIGATURES = str.maketrans({
 # Invisible characters some publishers put inside URLs/DOIs (e.g. a zero-width space between
 # every character), plus soft hyphens. They break URLs, DOIs and pattern matching.
 _INVISIBLE = re.compile("[\u00ad\u200b\u200c\u200d\u2060\ufeff]")
+# Control characters (except tab/newline/CR), noncharacters and lone surrogates that broken
+# PDF fonts sometimes produce. They carry no text and are invalid in XML/xlsx output.
+_JUNK = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _clean(text: str) -> str:
-    return _INVISIBLE.sub("", text.translate(_LIGATURES))
+    return _JUNK.sub("", _INVISIBLE.sub("", text.translate(_LIGATURES)))
 
 
 def _page_text(page, textpage=None) -> str:

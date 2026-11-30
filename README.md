@@ -116,6 +116,8 @@ python -m main --input-zip ./pdf_files/files.zip --xlsx-output ./results/output.
 - Before the first PDF, the tool checks that the LLM server is reachable, accepts the API key and serves `--model` (`/v1/models` for vLLM/LiteLLM, `/api/tags` for Ollama). If not, it stops with exit code 2.
 - If the LLM call fails for one section (e.g. the reference list is longer than the model's context), the datasets from the other section are still written. The PDF is reported as *incomplete* and the section is listed in `failed_sections` in the JSON output. If every section fails, the PDF counts as failed.
 - Ctrl-C or SIGTERM (which SLURM sends at the time limit) stops the run after the current results have been written, so a PDF never ends up in the CSV but not in the Excel file. The summary is printed, and the exit code is 130 (Ctrl-C) or 143 (SIGTERM). Run the same command with `--resume` to continue.
+- If the results cannot be written (disk full, unreadable xlsx …), the batch stops with exit code 2 instead of failing every following PDF.
+- An xlsx file made by older versions may fail to open with `ParseError: not well-formed (invalid token)`. Rebuild it from the CSV of the same run (which holds every row): `python -m extract_dataset.csv_to_xlsx results/output.csv results/output_rebuilt.xlsx`
 - Exit codes: 0 = all OK, 1 = some PDFs failed or are incomplete, 2 = batch stopped (LLM server problem or too many failures in a row).
 
 **Response (dataset, JSON)**

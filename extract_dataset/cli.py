@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -63,14 +64,29 @@ def _stop_name() -> str:
     return signal.Signals(_stop_signal).name if _stop_signal else "SIGINT"
 
 
-def _bools_to_ints(obj):
-    """Recursively replace True/False with 1/0 (None and other values are left unchanged)."""
+class OutputError(RuntimeError):
+    """Results could not be written (disk full, file locked, unreadable xlsx …); a batch should stop."""
+
+
+# Characters not allowed in XML 1.0, and so not in .xlsx files: control characters other than
+# tab/newline/CR, U+FFFE/U+FFFF, and lone surrogates (half an emoji, e.g. from a "\ud83d" escape
+# in the model's JSON). Without lxml, openpyxl writes them anyway and the workbook can then no
+# longer be opened ("ParseError: not well-formed (invalid token)"). Lone surrogates also make
+# writing UTF-8 (CSV/JSON) fail.
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _clean_values(obj):
+    """Recursively make values safe to write: True/False -> 1/0, and characters that are invalid
+    in XML removed from strings (None and other values are left unchanged)."""
     if isinstance(obj, bool):
         return int(obj)
+    if isinstance(obj, str):
+        return _XML_INVALID.sub("", obj)
     if isinstance(obj, dict):
-        return {k: _bools_to_ints(v) for k, v in obj.items()}
+        return {k: _clean_values(v) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_bools_to_ints(v) for v in obj]
+        return [_clean_values(v) for v in obj]
     return obj
 
 
@@ -87,7 +103,7 @@ def _result_rows(file_id: int, pdf: Path, paper_doi: str | None, das_found: bool
         rows = [{**base, **asdict(d), **tail} for d in datasets]
     else:
         rows = [{**base, **{k: None for k in _DATASET_FIELDS}, **tail}]
-    return _bools_to_ints(rows)
+    return _clean_values(rows)
 
 
 def _check_header(path: Path, header: list) -> None:
@@ -208,27 +224,32 @@ def _process_one(pdf: Path, args, file_id: int = 1) -> list[str]:
         **llm_usage.as_dict(),
         "datasets": [{**asdict(d), "vlm": args.model} for d in datasets],
     }
-    text = json.dumps(_bools_to_ints(output), indent=2, ensure_ascii=False)
+    text = json.dumps(_clean_values(output), indent=2, ensure_ascii=False)
 
     if not args.out and not args.quiet:
         print(text)
 
+    rows = _result_rows(file_id, pdf, paper_doi, das_found, ocr_pages, datasets, args.model, llm_usage)
     with _defer_stop():
-        if args.out:
-            out_path = Path(args.out)
-            if out_path.is_dir():
-                out_path = out_path / (pdf.stem + ".json")
-            out_path.write_text(text, encoding="utf-8")
-            print(f"[info] wrote {out_path}", file=sys.stderr)
-
-        if args.csv_output or args.xlsx_output:
-            rows = _result_rows(file_id, pdf, paper_doi, das_found, ocr_pages, datasets, args.model, llm_usage)
+        target = None
+        try:
+            if args.out:
+                target = out_path = Path(args.out)
+                if out_path.is_dir():
+                    target = out_path = out_path / (pdf.stem + ".json")
+                out_path.write_text(text, encoding="utf-8")
+                print(f"[info] wrote {out_path}", file=sys.stderr)
             if args.csv_output:
+                target = args.csv_output
                 _append_csv_rows(args.csv_output, rows)
                 print(f"[info] appended to {args.csv_output}", file=sys.stderr)
             if args.xlsx_output:
+                target = args.xlsx_output
                 _append_xlsx_rows(args.xlsx_output, rows)
                 print(f"[info] appended to {args.xlsx_output}", file=sys.stderr)
+        except Exception as exc:
+            # The same problem would hit every following PDF, so this is not a per-PDF error.
+            raise OutputError(f"cannot write results to {target}: {type(exc).__name__}: {exc}") from exc
 
     return failed_sections
 
@@ -409,6 +430,12 @@ def _process_batch(pdfs: list[Path], args) -> int:
         except FatalLLMError as exc:
             # Bad API key, unknown model, wrong URL … every remaining PDF would fail the same way.
             print(f"error: LLM server rejected the request, stopping batch: {exc}", file=sys.stderr)
+            attempted += 1
+            failed.append(pdf.name)
+            rc = 2
+            break
+        except OutputError as exc:
+            print(f"error: {pdf.name}: {exc}; stopping batch", file=sys.stderr)
             attempted += 1
             failed.append(pdf.name)
             rc = 2
