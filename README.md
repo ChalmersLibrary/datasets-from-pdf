@@ -1,7 +1,7 @@
 # datasets-from-pdf
 Proof-of-concept app to try and extract data availability information from a published paper in PDF format, by using Python, [Ollama LLM](https://ollama.com/) and/or a vLLM - such as [LiteLLM API](https://docs.litellm.ai/docs/) - chatbot. Using another (external) API service would work, but might require some changes to the code.      
 
-The app will try and extract the text from the PDF (or OCR if text extraction fails). It will then look for data and/or code information in Data Availability Statement (similair) or References sections (see *sections.py*) and analyze the results. The response is returned as JSON and can also be written to a CSV file (see below).   
+The app will try and extract the text from the PDF (or OCR if text extraction fails). It will then look for data and/or code information in (primarily) the Data Availability Statement (similair) or References sections (see *sections.py*) and analyze the results. The response is returned as JSON and can also be written to a CSV file (see below).   
 The prompts (`EXTRACT_PROMPT` and `ENRICH_PROMPT`) can be modified in *extract_dataset/models.py*; they are used by both backends.
 
 **Requirements**  
@@ -147,7 +147,8 @@ python -m main --input-zip ./pdf_files/files.zip --xlsx-output ./results/output.
 [info] Fetching https://github.com/MeaningOfLifeLab/First_project/
 {
   "id": 1,
-  "pdf": "pdf_files/test.pdf",
+  "pdf": "pdf_files/w123456.pdf",
+  "openalex_id": "https://openalex.org/W123456",
   "paper_doi": "10.1016/j.jss.2022.xxx",
   "das_found": 1,
   "ocr_pages": [],
